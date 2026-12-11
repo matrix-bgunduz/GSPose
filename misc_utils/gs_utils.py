@@ -291,9 +291,9 @@ def torch_compute_diameter_from_pointcloud(point_cloud, num_points=8192):
     max_distance_index = torch.argmax(pairwise_distances)
 
     # Convert the flattened index to 2D coordinates
-    num_points = len(point_cloud)
-    max_distance_row = max_distance_index // num_points
-    max_distance_col = max_distance_index % num_points
+    num_sampled_points = len(point_cloud_tensor)
+    max_distance_row = max_distance_index // num_sampled_points
+    max_distance_col = max_distance_index % num_sampled_points
 
     # Extract the coordinates of the points with the maximum distance
     point1 = point_cloud_tensor[max_distance_row]

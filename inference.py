@@ -66,27 +66,27 @@ def create_reference_database_from_RGB_images(model_func, obj_dataset, device, s
     obj_vecRs = obj_matRs[:, 2, :3]
     fps_inds = py3d_ops.sample_farthest_points(
         obj_vecRs[None, :, :], K=CFG.refer_view_num, random_start_point=False)[1].squeeze(0)  # obtain the FPS indices
-    ref_fps_images = list()
+    ref_fps_zoom_images = list()
     ref_fps_poses = list()
     ref_fps_camKs = list()
     for ref_idx in fps_inds:
         view_idx = ref_idx.item()
         datum = obj_dataset[view_idx]
         camK = datum['camK']      # 3x3
-        image = datum['image']    # HxWx3
+        image = datum['image']    # HxWx3, raw frames may differ in size per view
         pose = datum.get('allo_pose', datum['pose']) # 4x4
-        ref_fps_images.append(image)
+        zoom_image = gs_utils.zoom_in_and_crop_with_offset(image=image, # HxWx3 -> SxSx3
+                                                            K=camK,
+                                                            t=pose[:3, 3],
+                                                            radius=obj_dataset.bbox3d_diameter/2,
+                                                            target_size=CFG.zoom_image_scale,
+                                                            margin=CFG.zoom_image_margin)['zoom_image']
+        ref_fps_zoom_images.append(zoom_image)
         ref_fps_poses.append(pose)
         ref_fps_camKs.append(camK)
     ref_fps_poses = torch.stack(ref_fps_poses, dim=0)
     ref_fps_camKs = torch.stack(ref_fps_camKs, dim=0)
-    ref_fps_images = torch.stack(ref_fps_images, dim=0)
-    zoom_fps_images = gs_utils.zoom_in_and_crop_with_offset(image=ref_fps_images, # KxHxWx3 -> KxSxSx3
-                                                                K=ref_fps_camKs, 
-                                                                t=ref_fps_poses[:, :3, 3], 
-                                                                radius=obj_dataset.bbox3d_diameter/2,
-                                                                target_size=CFG.zoom_image_scale, 
-                                                                margin=CFG.zoom_image_margin)['zoom_image']
+    zoom_fps_images = torch.stack(ref_fps_zoom_images, dim=0) # KxSxSx3
     with torch.no_grad():
         if zoom_fps_images.shape[-1] == 3:
             zoom_fps_images = zoom_fps_images.permute(0, 3, 1, 2)
@@ -658,22 +658,23 @@ def eval_GSPose(model_func, obj_dataset, ref_database_dir, output_pose_dir=None,
                 raw_long_size = max(raw_hei, raw_wid)
                 raw_short_size = min(raw_hei, raw_wid)
                 raw_aspect_ratio = raw_short_size / raw_long_size
+                patch_size = model_func.dino_patch_size
                 if raw_hei < raw_wid:
                     new_wid = CFG.query_longside_scale
-                    new_hei = int(new_wid * raw_aspect_ratio)
+                    new_hei = max(patch_size, round(new_wid * raw_aspect_ratio / patch_size) * patch_size)
                 else:
                     new_hei = CFG.query_longside_scale
-                    new_wid = int(new_hei * raw_aspect_ratio)
+                    new_wid = max(patch_size, round(new_hei * raw_aspect_ratio / patch_size) * patch_size)
                 query_rescaling_factor = CFG.query_longside_scale / raw_long_size
                 que_image = que_image[None, ...].permute(0, 3, 1, 2).to(device)
                 que_image = torch_F.interpolate(que_image, size=(new_hei, new_wid), mode='bilinear', align_corners=True)
-                
-                # obj_data = naive_perform_segmentation_and_encoding(model_func, 
+
+                # obj_data = naive_perform_segmentation_and_encoding(model_func,
                                                                     # device=device,
                                                                     # que_image=que_image,
                                                                     # ref_database=reference_database)
-                
-                obj_data = perform_segmentation_and_encoding(model_func, 
+
+                obj_data = perform_segmentation_and_encoding(model_func,
                                                             device=device,
                                                             que_image=que_image,
                                                             ref_database=reference_database)
@@ -1008,22 +1009,23 @@ def eval_GSPose_with_database(model_func, obj_dataset, reference_database, outpu
                 raw_long_size = max(raw_hei, raw_wid)
                 raw_short_size = min(raw_hei, raw_wid)
                 raw_aspect_ratio = raw_short_size / raw_long_size
+                patch_size = model_func.dino_patch_size
                 if raw_hei < raw_wid:
                     new_wid = CFG.query_longside_scale
-                    new_hei = int(new_wid * raw_aspect_ratio)
+                    new_hei = max(patch_size, round(new_wid * raw_aspect_ratio / patch_size) * patch_size)
                 else:
                     new_hei = CFG.query_longside_scale
-                    new_wid = int(new_hei * raw_aspect_ratio)
+                    new_wid = max(patch_size, round(new_hei * raw_aspect_ratio / patch_size) * patch_size)
                 query_rescaling_factor = CFG.query_longside_scale / raw_long_size
                 que_image = que_image[None, ...].permute(0, 3, 1, 2).to(device)
                 que_image = torch_F.interpolate(que_image, size=(new_hei, new_wid), mode='bilinear', align_corners=True)
-                
-                # obj_data = naive_perform_segmentation_and_encoding(model_func, 
+
+                # obj_data = naive_perform_segmentation_and_encoding(model_func,
                                                                     # device=device,
                                                                     # que_image=que_image,
                                                                     # ref_database=reference_database)
-                
-                obj_data = perform_segmentation_and_encoding(model_func, 
+
+                obj_data = perform_segmentation_and_encoding(model_func,
                                                             device=device,
                                                             que_image=que_image,
                                                             ref_database=reference_database)

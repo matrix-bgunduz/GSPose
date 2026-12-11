@@ -39,7 +39,7 @@ class model_arch(nn.Module):
 
         self.backbone_feat_dim = 768
         self.dino_block_indices = [2, 5, 8, 11] # the 3nd, 6th, 9th, 12th blocks
-        self.dino_backbone = torch.hub.load('facebookresearch/dinov2', 'dinov2_vitb14', verbose=False)
+        self.dino_backbone = torch.hub.load('facebookresearch/dinov2:6a6261546c3357f2c243a60cfafa6607f84efcb7', 'dinov2_vitb14', verbose=False, skip_validation=True)
         for param in self.dino_backbone.parameters():
             param.requires_grad = False
         

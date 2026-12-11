@@ -315,6 +315,9 @@ class GaussianModel:
         return optimizable_tensors
 
     def prune_points(self, mask):
+        if mask.all():
+            print("Warning: Tried to prune everything, ignore")
+            return
         valid_points_mask = ~mask
         optimizable_tensors = self._prune_optimizer(valid_points_mask)
 

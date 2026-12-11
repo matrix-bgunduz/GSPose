@@ -9,6 +9,7 @@ import mediapy as media
 from pytorch3d import io as py3d_io
 from pytorch3d import ops as py3d_ops
 from pytorch3d import transforms as py3d_transform
+from plyfile import PlyData
 
 PROJ_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.append(PROJ_ROOT)
@@ -39,6 +40,24 @@ LINEMOID_OBJECTS = {
     "lamp": "lamp", 
     "phone": "phone",
     }
+
+YP_MODEL_ONEPOSE_OBJECTS = {
+    # "yp_model_2": "yp_model_2",
+    # "yp_model_4_3_cropped": "yp_model_4_3_cropped",
+    # "yp_model_mix_4_3-4_4_cropped": "yp_model_mix_4_3-4_4_cropped"
+    # "yp_model_mix_4_3-5_2_cropped": "yp_model_mix_4_3-5_2_cropped"
+    # "arleigh_burke_fly_cropped": "arleigh_burke_fly_cropped"
+    # "yp_real_1": "yp_real_1"
+    # "yp_real_1_segmented": "yp_real_1_segmented"
+    "yp_real_1_segmented_cropped": "yp_real_1_segmented_cropped",
+    "yp_real_2_segmented_cropped": "yp_real_2_segmented_cropped", 
+    "yp_sim_1_cropped": "yp_sim_1_cropped",
+    "yp_sim_2_cropped": "yp_sim_2_cropped",
+    "yp_model_6_1_cropped": "yp_model_6_1_cropped",
+    "yp_model_6_2_cropped": "yp_model_6_2_cropped",
+    "yp_model_6_3_cropped": "yp_model_6_3_cropped",
+    "yp_model_6_4_cropped": "yp_model_6_4_cropped",
+}
 
 YCBV_OBJECTS = {
     '002_master_chef_can': 1,
@@ -601,9 +620,15 @@ class LOWTEXTUREVideo_Dataset(torch.utils.data.Dataset):
             self.image_IDs.append(frame_idx)
         
         self.coseg_mask_dir = os.path.join(self.obj_seq_path, 'video_coseg_mask')
-        self.obj_cad_model_path = os.path.join(LOWTEXTURE_SCNNED_OBJEJCT_PATH, self.obj_dir_name, 'model.obj')
+        self.obj_cad_model_path = os.path.join(LOWTEXTURE_SCNNED_OBJEJCT_PATH, self.obj_dir_name, 'model.ply')
         if os.path.exists(self.obj_cad_model_path):
-            self.obj_pointcloud = py3d_io.load_obj(self.obj_cad_model_path)[0].numpy()
+            # pytorch3d's load_ply only supports a face element with a single
+            # list property; these scanned models also carry per-face
+            # texcoord/color properties, so read vertices directly instead.
+            ply_vertex = PlyData.read(self.obj_cad_model_path)['vertex']
+            self.obj_pointcloud = np.stack(
+                [ply_vertex['x'], ply_vertex['y'], ply_vertex['z']], axis=1
+            ).astype(np.float32)
             try:
                 self.diameter = float(np.loadtxt(os.path.join(LOWTEXTURE_SCNNED_OBJEJCT_PATH, self.obj_dir_name, 'diameter.txt')))
             except:
@@ -629,6 +654,160 @@ class LOWTEXTUREVideo_Dataset(torch.utils.data.Dataset):
         data_dict['camK'] = torch.as_tensor(camK, dtype=torch.float32) 
         data_dict['pose'] = torch.as_tensor(pose, dtype=torch.float32)
         data_dict['image'] = torch.as_tensor(image, dtype=torch.float32)    
+        data_dict['allo_pose'] = torch.as_tensor(allo_pose, dtype=torch.float32)
+
+        if self.obj_database_dir is not None:
+            data_dict['coseg_mask_path'] = os.path.join(self.obj_database_dir, 'pred_coseg_mask', '{:06d}.png'.format(image_ID))
+
+        return data_dict
+
+    def collate_fn(self, batch):
+        """
+        batchify the data
+        """
+        new_batch = dict()
+        for each_dat in batch:
+            for key, val in each_dat.items():
+                if key not in new_batch:
+                    new_batch[key] = list()
+                new_batch[key].append(val)
+
+        for key, val in new_batch.items():
+            new_batch[key] = torch.stack(val, dim=0)
+
+        return new_batch
+
+
+class YPModelOneposeDataset(torch.utils.data.Dataset):
+    def __init__(self, data_root, obj_name, subset_mode='train', num_grid_points=4096, obj_database_dir=None, 
+                 num_refer_views=-1, 
+                 use_gt_mask=False,
+                 use_binarized_mask=False,
+                 load_yolo_det=False):
+        assert(subset_mode in ['train', 'test']), f'{subset_mode} is not a valid subset mode [train, test]'
+        assert(obj_name in YP_MODEL_ONEPOSE_OBJECTS.keys()), f'{obj_name} is not in the LowTexture {YP_MODEL_ONEPOSE_OBJECTS.keys()}'
+        self.subset_mode = subset_mode
+        self.data_root = data_root
+        self.obj_name = obj_name
+        self.num_grid_points = num_grid_points
+        self.obj_dir_name = YP_MODEL_ONEPOSE_OBJECTS[self.obj_name]
+        self.obj_dir = os.path.join(self.data_root, self.obj_dir_name)
+
+        self.is_symmetric = False
+        self.obj_database_dir = obj_database_dir
+        self.use_binarized_mask = use_binarized_mask
+
+        self.obj_bbox3d = gs_utils.read_numpy_data_from_txt(os.path.join(self.obj_dir, 'box3d_corners.txt')) # in meter
+        min_3D_corner = self.obj_bbox3d.min(axis=0)
+        max_3D_corner = self.obj_bbox3d.max(axis=0)
+        obj_bbox3D_dims = max_3D_corner - min_3D_corner
+        grid_cube_size = (np.prod(obj_bbox3D_dims, axis=0) / self.num_grid_points)**(1/3)
+        xnum, ynum, znum = np.ceil(obj_bbox3D_dims / grid_cube_size).astype(np.int64)
+        xmin, ymin, zmin = min_3D_corner
+        xmax, ymax, zmax = max_3D_corner
+        zgrid, ygrid, xgrid = np.meshgrid(np.linspace(zmin, zmax, znum),
+                                            np.linspace(ymin, ymax, ynum), 
+                                            np.linspace(xmin, xmax, xnum), 
+                                            indexing='ij')
+        self.bbox3d_grid_points = np.stack([xgrid, ygrid, zgrid], axis=-1).reshape(-1, 3)
+        self.bbox3d_diameter = np.linalg.norm(obj_bbox3D_dims)
+
+        seq_suffix = '-1' if self.subset_mode == 'train' else '-2'
+        default_seq_path = os.path.join(self.obj_dir, f'{self.obj_name}{seq_suffix}')
+        if os.path.isdir(default_seq_path):
+            self.obj_seq_path = default_seq_path
+        else:
+            # sequence folders are sometimes named differently from obj_name (e.g. a
+            # "_cropped" model dir wrapping unmodified raw-scan sequence folders)
+            seq_matches = [_d for _d in os.listdir(self.obj_dir)
+                           if _d.endswith(seq_suffix) and os.path.isdir(os.path.join(self.obj_dir, _d))]
+            assert len(seq_matches) == 1, \
+                f'Expected exactly one sequence dir ending with "{seq_suffix}" in {self.obj_dir}, found {seq_matches}'
+            self.obj_seq_path = os.path.join(self.obj_dir, seq_matches[0])
+
+        intrinsic_path = os.path.join(self.obj_seq_path, 'intrinsics.txt')
+        self.intrin_ba_dir = os.path.join(self.obj_seq_path, 'intrin_ba')
+        self.per_frame_intrinsics = (not os.path.exists(intrinsic_path)) and os.path.isdir(self.intrin_ba_dir)
+        if not self.per_frame_intrinsics:
+            try:
+                self.camK = np.eye(3)
+                intrin_params = dict()
+                with open(intrinsic_path) as f:
+                    txt_dat = f.readlines()
+                    for _line in txt_dat:
+                        _key, _val = _line.strip().split(':')
+                        intrin_params[_key] = float(_val)
+                self.camK [0, 0] = intrin_params['fx']
+                self.camK [1, 1] = intrin_params['fy']
+                self.camK [0, 2] = intrin_params['cx']
+                self.camK [1, 2] = intrin_params['cy']
+            except:
+                self.camK = gs_utils.read_numpy_data_from_txt(intrinsic_path)
+
+        self.pose_dir = os.path.join(self.obj_seq_path, 'poses_ba')
+        self.video_path = os.path.join(self.obj_seq_path, 'Frames.m4v')
+        self.color_dir = os.path.join(self.obj_seq_path, 'color')
+        self.use_color_frames = (not os.path.exists(self.video_path)) and os.path.isdir(self.color_dir)
+        if self.use_color_frames:
+            IMG_NUM = len([_f for _f in os.listdir(self.color_dir) if _f.lower().endswith(('.png', '.jpg', '.jpeg'))])
+        else:
+            self.video_frames = media.read_video(self.video_path) # NxHxWx3
+            IMG_NUM, IMG_HEI, IMG_WID = self.video_frames.shape[:3]
+        self.poses = list()
+        self.allo_poses = list()
+        self.image_IDs = list()
+        self.camKs = list()
+        for frame_idx in range(IMG_NUM):
+            pose_path = os.path.join(self.pose_dir, f'{frame_idx}.txt')
+            if not os.path.exists(pose_path):
+                continue
+            obj_pose = gs_utils.read_numpy_data_from_txt(pose_path)
+            self.poses.append(obj_pose)
+            allo_pose = obj_pose.copy()
+            allo_pose[:3, :3] = gs_utils.egocentric_to_allocentric(allo_pose)[:3, :3]
+            self.allo_poses.append(allo_pose)
+
+            self.image_IDs.append(frame_idx)
+            if self.per_frame_intrinsics:
+                frame_intrin_path = os.path.join(self.intrin_ba_dir, f'{frame_idx}.txt')
+                self.camKs.append(gs_utils.read_numpy_data_from_txt(frame_intrin_path))
+
+        self.coseg_mask_dir = os.path.join(self.obj_seq_path, 'video_coseg_mask')
+        self.obj_cad_model_path = os.path.join(self.obj_dir, 'model.ply')
+        if os.path.exists(self.obj_cad_model_path):
+            self.obj_pointcloud = py3d_io.load_ply(self.obj_cad_model_path)[0].numpy()
+            # ply_vertex = PlyData.read(self.obj_cad_model_path)['vertex']
+            # self.obj_pointcloud = np.stack(
+            #     [ply_vertex['x'], ply_vertex['y'], ply_vertex['z']], axis=1
+            # ).astype(np.float32)
+            try:
+                self.diameter = float(np.loadtxt(os.path.join(self.obj_dir, 'diameter.txt')))
+            except:
+                self.diameter = gs_utils.torch_compute_diameter_from_pointcloud(self.obj_pointcloud)
+        else:
+            self.obj_pointcloud = None
+            self.diameter = self.bbox3d_diameter
+
+
+
+    def __len__(self):
+        return len(self.poses)
+
+    def __getitem__(self, idx):
+        data_dict = dict()
+        camK = self.camKs[idx] if self.per_frame_intrinsics else self.camK
+        pose = self.poses[idx]
+        image_ID = self.image_IDs[idx]
+        allo_pose = self.allo_poses[idx]
+        if self.use_color_frames:
+            image = np.array(Image.open(os.path.join(self.color_dir, f'{image_ID}.png')).convert('RGB')) / 255.0
+        else:
+            image = np.array(self.video_frames[image_ID]) / 255.0
+
+        data_dict['image_ID'] = image_ID
+        data_dict['camK'] = torch.as_tensor(camK, dtype=torch.float32)
+        data_dict['pose'] = torch.as_tensor(pose, dtype=torch.float32)
+        data_dict['image'] = torch.as_tensor(image, dtype=torch.float32)
         data_dict['allo_pose'] = torch.as_tensor(allo_pose, dtype=torch.float32)
 
         if self.obj_database_dir is not None:
@@ -797,7 +976,10 @@ datasetCallbacks = {
                         'DATASETLOADER': LOWTEXTUREVideo_Dataset, 
                         'DATAROOT': os.path.join(DATASPACE_DIR, 'onepose_dataset/lowtexture_test_data'),
                         },
-              
+    "YP_MODEL_ONEPOSE": {'OBJECTS': YP_MODEL_ONEPOSE_OBJECTS, 
+                        'DATASETLOADER': YPModelOneposeDataset, 
+                        'DATAROOT': os.path.join(DATASPACE_DIR, 'onepose_train'),
+                        },
 }
 
 
